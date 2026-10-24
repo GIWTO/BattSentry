@@ -1,0 +1,137 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Windows Binaries
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+          include-prerelease: true
+
+      - name: Install Inno Setup
+        run: |
+          choco install innosetup --no-progress
+          echo "C:\Program Files (x86)\Inno Setup 6" >> $env:GITHUB_PATH
+          echo "C:\Program Files\Inno Setup 6" >> $env:GITHUB_PATH
+          echo "C:\Program Files (x86)\Inno Setup 7" >> $env:GITHUB_PATH
+          echo "C:\Program Files\Inno Setup 7" >> $env:GITHUB_PATH
+
+      - name: Extract Tag or Version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $ver = "1.0.0-ci-$($env:GITHUB_RUN_NUMBER)"
+          }
+          echo "VERSION=$ver" >> $env:GITHUB_ENV
+          echo "Version is: $ver"
+
+      - name: Publish BattSentry.App (WinUI 3 + Trimming)
+        shell: pwsh
+        run: |
+          dotnet publish csharp/src/BattSentry.App/BattSentry.App.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:Platform=x64 `
+            -p:PublishTrimmed=true `
+            -p:Version="${{ env.VERSION }}" `
+            -o csharp/publish
+
+      - name: Publish BattSentry.Cli (Native AOT)
+        shell: pwsh
+        run: |
+          dotnet publish csharp/src/BattSentry.Cli/BattSentry.Cli.csproj `
+            -c Release `
+            -r win-x64 `
+            -p:PublishAot=true `
+            -p:Platform=x64 `
+            -p:Version="${{ env.VERSION }}" `
+            -o csharp/publish-cli
+          Copy-Item csharp/publish-cli/BattSentry.Cli.exe .
+
+      - name: Create Portable Zip
+        shell: pwsh
+        run: |
+          $zipName = "BattSentry-v${{ env.VERSION }}-windows-x64.zip"
+          python -c @"
+          import os, zipfile
+          zip_path = '$zipName'
+          source_dir = r'csharp/publish'
+          keep_langs = {'zh-CN', 'zh-TW', 'en-us'}
+          with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, dirs, files in os.walk(source_dir):
+                  rel_root = os.path.relpath(root, source_dir)
+                  if rel_root != '.':
+                      parts = rel_root.split(os.sep)
+                      top = parts[0]
+                      if ('-' in top or len(top) == 2) and top not in keep_langs:
+                          continue
+                  for file in files:
+                      if file.endswith('.pdb'):
+                          continue
+                      abs_fp = os.path.join(root, file)
+                      arc_name = os.path.relpath(abs_fp, source_dir)
+                      zf.write(abs_fp, arc_name)
+          print('Zip packaging complete:', zip_path)
+          "@
+          echo "PORTABLE_ZIP=$zipName" >> $env:GITHUB_ENV
+
+      - name: Compile Inno Setup Installer
+        shell: pwsh
+        run: |
+          cd csharp
+          iscc /DMyAppVersion="${{ env.VERSION }}" installer.iss
+          cd ..
+          if (-not (Test-Path "BattSentry-Setup.exe")) {
+            throw "BattSentry-Setup.exe not found after compilation!"
+          }
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BattSentry-Binaries-${{ env.VERSION }}
+          path: |
+            BattSentry-Setup.exe
+            ${{ env.PORTABLE_ZIP }}
+            BattSentry.Cli.exe
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: BattSentry ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            BattSentry-Setup.exe
+            ${{ env.PORTABLE_ZIP }}
+            BattSentry.Cli.exe

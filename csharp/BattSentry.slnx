@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BattSentry.App/BattSentry.App.csproj">
+      <Platform Project="x64" />
+    </Project>
+    <Project Path="src/BattSentry.Cli/BattSentry.Cli.csproj" />
+    <Project Path="src/BattSentry.Core/BattSentry.Core.csproj" />
+    <Project Path="src/BattSentry.Installer/BattSentry.Installer.csproj" />
+  </Folder>
+</Solution>

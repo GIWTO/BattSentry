@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <RootNamespace>BattSentry.Cli</RootNamespace>
+    <AssemblyName>BattSentry.Cli</AssemblyName>
+    <PublishAot Condition="'$(AotPublish)' == 'true'">true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <StripSymbols>true</StripSymbols>
+    <OptimizationPreference>Size</OptimizationPreference>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BattSentry.Core\BattSentry.Core.csproj" />
+  </ItemGroup>
+
+</Project>

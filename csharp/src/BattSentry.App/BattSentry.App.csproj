@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>BattSentry.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Platform>x64</Platform>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250108002" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
+    <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BattSentry.Core\BattSentry.Core.csproj" />
+  </ItemGroup>
+
+  <!-- 引入根目录下的应用图标 -->
+  <ItemGroup>
+    <Content Include="..\..\..\app.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- 发布精简：自动移除未使用的诊断调试器与第三方可选组件 (如 WebView2/WinUIEdit/Widgets) -->
+  <Target Name="StripUnusedPublishArtifacts" AfterTargets="Publish">
+    <ItemGroup>
+      <_UnneededArtifacts Include="$(PublishDir)Microsoft.DiaSymReader.Native.amd64.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)mscordbi.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)mscordaccore.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)mscordaccore_amd64_amd64_*.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)createdump.exe" />
+      <_UnneededArtifacts Include="$(PublishDir)WinUIEdit.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)Microsoft.Windows.Widgets.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)Microsoft.Windows.Widgets.Projection.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)Microsoft.Windows.Widgets.winmd" />
+      <_UnneededArtifacts Include="$(PublishDir)WebView2Loader.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)Microsoft.Web.WebView2.Core.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)Microsoft.Web.WebView2.Core.Projection.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)runtimes\win-x64\native\WebView2Loader.dll" />
+      <_UnneededArtifacts Include="$(PublishDir)*.pdb" />
+    </ItemGroup>
+    <Delete Files="@(_UnneededArtifacts)" ContinueOnError="true" />
+  </Target>
+
+</Project>

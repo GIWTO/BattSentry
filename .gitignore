@@ -1,0 +1,45 @@
+# ==========================================
+# 本地 Agent / 助手工作区文件 (严格不提交)
+# ==========================================
+.workbuddy/
+.pi/
+.agents/
+
+# ==========================================
+# .NET / C# 编译产物
+# ==========================================
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+publish/
+publish-*/
+*.user
+*.userosscache
+*.sln.docstates
+*.suo
+.vs/
+.vscode/
+.idea/
+
+# 编译生成的大文件与符号
+*.pdb
+*.ilk
+*.aps
+*.intermediate.pri
+
+# ==========================================
+# 本地发布交付包 (由 GitHub Actions CI/CD 自动构建发布)
+# ==========================================
+BattSentry-Setup*.exe
+BattSentry*.zip
+BattSentry.Cli.exe
+
+# ==========================================
+# 本地运行时外设配置与临时文件
+# ==========================================
+devices.json
+config.json
+*.log
+Thumbs.db
+desktop.ini
