@@ -15,7 +15,7 @@ on:
 
 jobs:
   build:
-    name: Build Windows Binaries
+    name: Build Windows Native Binaries
     runs-on: windows-latest
     permissions:
       contents: write
@@ -25,11 +25,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
 
       - name: Install Inno Setup
         run: |
@@ -51,54 +46,33 @@ jobs:
           echo "VERSION=$ver" >> $env:GITHUB_ENV
           echo "Version is: $ver"
 
-      - name: Publish BattSentry.App (WinUI 3 + Trimming)
+      - name: Compile Pure Native App & CLI (C17 + Win32)
         shell: pwsh
         run: |
-          dotnet publish csharp/src/BattSentry.App/BattSentry.App.csproj `
-            -c Release `
-            -r win-x64 `
-            --self-contained true `
-            -p:Platform=x64 `
-            -p:PublishTrimmed=true `
-            -p:Version="${{ env.VERSION }}" `
-            -o csharp/publish
-
-      - name: Publish BattSentry.Cli (Native AOT)
-        shell: pwsh
-        run: |
-          dotnet publish csharp/src/BattSentry.Cli/BattSentry.Cli.csproj `
-            -c Release `
-            -r win-x64 `
-            -p:PublishAot=true `
-            -p:Platform=x64 `
-            -p:Version="${{ env.VERSION }}" `
-            -o csharp/publish-cli
-          Copy-Item csharp/publish-cli/BattSentry.Cli.exe .
+          New-Item -ItemType Directory -Force -Path native/bin | Out-Null
+          Push-Location native
+          windres src/app.rc -O coff -o bin/app.res
+          gcc -std=c17 -Os -s -Wall -Wno-unused-function -mwindows `
+            src/hid_win32.c src/protocols.c src/config_mgr.c src/icon_raster.c src/ui_panel.c src/app_main.c bin/app.res `
+            -o bin/BattSentry.App.exe -luser32 -lgdi32 -lshell32 -ladvapi32 -lkernel32 -lm
+          gcc -std=c17 -Os -s -Wall -Wno-unused-function `
+            src/hid_win32.c src/protocols.c src/config_mgr.c src/cli_main.c `
+            -o bin/BattSentry.Cli.exe -luser32 -lshell32 -ladvapi32 -lkernel32 -lm
+          Remove-Item bin/app.res -Force
+          Copy-Item ../app.ico bin/app.ico -Force
+          Copy-Item bin/BattSentry.Cli.exe ../BattSentry.Cli.exe -Force
+          Pop-Location
 
       - name: Create Portable Zip
         shell: pwsh
         run: |
           $zipName = "BattSentry-v${{ env.VERSION }}-windows-x64.zip"
           python -c @"
-          import os, zipfile
-          zip_path = '$zipName'
-          source_dir = r'csharp/publish'
-          keep_langs = {'zh-CN', 'zh-TW', 'en-us'}
-          with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-              for root, dirs, files in os.walk(source_dir):
-                  rel_root = os.path.relpath(root, source_dir)
-                  if rel_root != '.':
-                      parts = rel_root.split(os.sep)
-                      top = parts[0]
-                      if ('-' in top or len(top) == 2) and top not in keep_langs:
-                          continue
-                  for file in files:
-                      if file.endswith('.pdb'):
-                          continue
-                      abs_fp = os.path.join(root, file)
-                      arc_name = os.path.relpath(abs_fp, source_dir)
-                      zf.write(abs_fp, arc_name)
-          print('Zip packaging complete:', zip_path)
+          import zipfile
+          with zipfile.ZipFile('$zipName', 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zf.write(r'native\bin\BattSentry.App.exe', 'BattSentry.App.exe')
+              zf.write(r'native\bin\app.ico', 'app.ico')
+          print('Zip packaging complete:', '$zipName')
           "@
           echo "PORTABLE_ZIP=$zipName" >> $env:GITHUB_ENV
 

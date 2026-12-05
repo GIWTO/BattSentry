@@ -3,142 +3,98 @@ using BattSentry.Core.Models;
 
 namespace BattSentry.Core.Protocols;
 
-/// <summary>
-/// 国产 VXE / VGN / ATK 蜻蜓 (Dragonfly) 系列无线鼠标原生协议解析器
-/// 支持 ATK1 (17字节校验和) 与 ATK2 (64字节特性帧)
-/// </summary>
+/// <summary>国产 VXE / VGN / ATK 蜻蜓系列无线鼠标原生协议解析器（ATK2 64B + ATK1 17B 0x55 校验）。</summary>
 public static class AtkDragonflyReader
 {
-    // 常见 VGN / ATK / VXE 蜻蜓鼠标 VID: 0x373B, 0x248A, 0x258A 等
     private static readonly byte[] Atk2Payload = [0x7D, 0x72, 0x02, 0x00, 0x01, 0x07, 0x01];
 
-    public static Reading? TryRead(HidIface iface)
+    /// <summary>严格过滤：绝不对罗技或系统触摸板/内置设备盲发探测包。</summary>
+    public static bool IsCandidate(HidIface iface)
     {
-        // 蜻蜓鼠标通常通过 UsagePage 0xFF05 (64字节) 或 0xFF02 (17字节) 通讯
-        bool isAtk2Candidate = iface.OutputLength >= 64 && (iface.UsagePage == 0xFF05 || iface.UsagePage >= 0xFF00);
-        bool isAtk1Candidate = iface.OutputLength >= 17 && (iface.UsagePage == 0xFF02 || iface.UsagePage >= 0xFF00);
+        if (iface.Vid is LogitechHidppReader.LogitechVid or 0x045E or 0x06CB or 0x8087) return false;
+        if (iface.OutputLength < 17) return false;
 
-        if (!isAtk2Candidate && !isAtk1Candidate)
-        {
-            return null;
-        }
+        bool knownBrand = iface.Vid is 0x373B or 0x248A or 0x258A or 0x3554
+            || iface.Product.Contains("Dragonfly", StringComparison.OrdinalIgnoreCase)
+            || iface.Product.Contains("VGN", StringComparison.OrdinalIgnoreCase)
+            || iface.Product.Contains("VXE", StringComparison.OrdinalIgnoreCase)
+            || iface.Product.Contains("ATK", StringComparison.OrdinalIgnoreCase);
+
+        return knownBrand ? iface.UsagePage >= 0xFF00 : iface.UsagePage is 0xFF05 or 0xFF02;
+    }
+
+    public static Reading? TryRead(HidIface iface, string? channelHint = null)
+    {
+        if (!IsCandidate(iface)) return null;
 
         using var dev = new HidDevice(iface.Path, write: true);
         if (!dev.CanWrite) return null;
 
-        // 1. 优先尝试 ATK 协议 2 (新版蜻蜓 / MAD60 / A9 / 64字节协议)
+        // 命中缓存提示时直接走对应版本，避免先等另一版本超时
+        if (channelHint == "atk1" && iface.OutputLength >= 17)
+            return TryReadAtk1(dev, iface) ?? (iface.OutputLength >= 64 ? TryReadAtk2(dev, iface) : null);
+
         if (iface.OutputLength >= 64)
         {
             var r2 = TryReadAtk2(dev, iface);
-            if (r2 != null && r2.Ok) return r2;
+            if (r2 != null) return r2;
         }
-
-        // 2. 尝试 ATK 协议 1 (经典蜻蜓 F1 / F1 Pro / R1 / 17字节 0x55 校验和协议)
-        if (iface.OutputLength >= 17)
-        {
-            var r1 = TryReadAtk1(dev, iface);
-            if (r1 != null && r1.Ok) return r1;
-        }
-
-        return null;
+        return iface.OutputLength >= 17 ? TryReadAtk1(dev, iface) : null;
     }
 
     private static Reading? TryReadAtk2(HidDevice dev, HidIface iface)
     {
-        byte[] req = new byte[Math.Max(64, (int)iface.OutputLength)];
-        req[0] = 0x08; // Report ID
-        Array.Copy(Atk2Payload, 0, req, 1, Atk2Payload.Length);
+        Span<byte> req = stackalloc byte[Math.Max(64, (int)iface.OutputLength)];
+        req.Clear();
+        req[0] = 0x08;
+        Atk2Payload.CopyTo(req[1..]);
 
-        byte[] readBuf = new byte[Math.Max(64, (int)iface.InputLength)];
-
-        for (int retry = 0; retry < 2; retry++)
+        return Query(dev, req, iface.InputLength, (buf, n) =>
         {
-            dev.Drain();
-            if (!dev.WriteOutput(req)) return null;
-
-            DateTime deadline = DateTime.UtcNow.AddMilliseconds(500);
-            while (DateTime.UtcNow < deadline)
-            {
-                if (dev.TryReadInput(readBuf, 100, out int bytesRead))
-                {
-                    // 回复特征：长度 > 7，rep[1] == 0x72 且 rep[5] == 0x07，电量在 rep[7]
-                    if (bytesRead > 7 && readBuf[1] == 0x72 && readBuf[5] == 0x07)
-                    {
-                        byte level = Math.Clamp(readBuf[7], (byte)0, (byte)100);
-                        string prodName = string.IsNullOrWhiteSpace(iface.Product) ? "VXE 蜻蜓无线鼠标" : iface.Product;
-                        return Reading.Success(
-                            name: prodName,
-                            level: level,
-                            source: "ATK 协议 2 (64B)",
-                            detail: "正常连接",
-                            raw: readBuf[..bytesRead]);
-                    }
-                }
-            }
-        }
-
-        return null;
+            if (n <= 7 || buf[1] != 0x72 || buf[5] != 0x07) return null;
+            string name = string.IsNullOrWhiteSpace(iface.Product) ? "VXE 蜻蜓无线鼠标" : iface.Product;
+            return Reading.Success(name, buf[7], "ATK 协议 2 (64B)", "正常连接", buf[..n].ToArray(), false, "atk2");
+        });
     }
 
     private static Reading? TryReadAtk1(HidDevice dev, HidIface iface)
     {
-        // 17 字节请求命令: ReportID(0x08) + [0x04, 0x00...14个0] + 校验字节
-        byte[] cmd = new byte[16];
-        cmd[0] = 0x04;
-        cmd[15] = CalculateAtk1Checksum(0x08, cmd);
-
-        byte[] req = new byte[Math.Max(17, (int)iface.OutputLength)];
+        Span<byte> req = stackalloc byte[Math.Max(17, (int)iface.OutputLength)];
+        req.Clear();
         req[0] = 0x08;
-        Array.Copy(cmd, 0, req, 1, 16);
+        req[1] = 0x04;
+        req[16] = (byte)((0x55 - ((0x08 + 0x04) & 0xFF)) & 0xFF); // 0x49
 
-        byte[] readBuf = new byte[Math.Max(64, (int)iface.InputLength)];
-
-        for (int retry = 0; retry < 2; retry++)
+        return Query(dev, req, iface.InputLength, (buf, n) =>
         {
-            dev.Drain();
-            if (!dev.WriteOutput(req)) return null;
+            if (n < 17 || buf[0] != 0x08 || buf[1] != 0x04) return null;
+            int sum = 0;
+            for (int i = 0; i < 17; i++) sum += buf[i];
+            if ((sum & 0xFF) != 0x55) return null;
 
-            DateTime deadline = DateTime.UtcNow.AddMilliseconds(500);
-            while (DateTime.UtcNow < deadline)
-            {
-                if (dev.TryReadInput(readBuf, 100, out int bytesRead))
-                {
-                    // 校验 ATK1 回复合规性
-                    if (bytesRead >= 17 && readBuf[0] == 0x08 && readBuf[1] == 0x04)
-                    {
-                        int sum = 0;
-                        for (int i = 0; i < 17; i++) sum += readBuf[i];
-                        if ((sum & 0xFF) == 0x55)
-                        {
-                            byte level = Math.Clamp(readBuf[6], (byte)0, (byte)100);
-                            bool wired = readBuf[7] != 0;
-                            string status = wired ? "有线充电中" : "无线放电中";
-                            string prodName = string.IsNullOrWhiteSpace(iface.Product) ? "VXE 蜻蜓无线鼠标" : iface.Product;
-
-                            var reading = Reading.Success(
-                                name: prodName,
-                                level: level,
-                                source: "ATK 协议 1 (17B / 0x55校验)",
-                                detail: status,
-                                raw: readBuf[..bytesRead]);
-                            reading.Charging = wired;
-                            return reading;
-                        }
-                    }
-                }
-            }
-        }
-
-        return null;
+            bool wired = buf[7] != 0;
+            string name = string.IsNullOrWhiteSpace(iface.Product) ? "VXE 蜻蜓无线鼠标" : iface.Product;
+            return Reading.Success(name, buf[6], "ATK 协议 1 (17B / 0x55校验)", wired ? "有线充电中" : "无线放电中", buf[..n].ToArray(), wired, "atk1");
+        });
     }
 
-    private static byte CalculateAtk1Checksum(byte reportId, byte[] cmd)
+    private static Reading? Query(HidDevice dev, ReadOnlySpan<byte> req, int inputLen, Func<byte[], int, Reading?> parse)
     {
-        int total = reportId;
-        for (int i = 0; i < 15; i++)
+        byte[] buf = new byte[Math.Max(64, inputLen)];
+        for (int retry = 0; retry < 2; retry++)
         {
-            total += cmd[i];
+            dev.FlushInput();
+            if (!dev.WriteOutput(req)) return null;
+
+            long deadline = Environment.TickCount64 + 150;
+            while (true)
+            {
+                int rem = (int)(deadline - Environment.TickCount64);
+                if (rem <= 0 || !dev.TryReadInput(buf, rem, out int n)) break;
+                var r = parse(buf, n);
+                if (r != null) return r;
+            }
         }
-        return (byte)((0x55 - (total & 0xFF)) & 0xFF);
+        return null;
     }
 }

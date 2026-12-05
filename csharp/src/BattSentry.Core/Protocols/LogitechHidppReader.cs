@@ -9,303 +9,274 @@ public static class LogitechHidppReader
 {
     public const int LogitechVid = 0x046D;
 
-    public static Reading? TryRead(HidIface iface, bool verbose = false)
+    // Linux 内核 drivers/hid/hid-logitech-hidpp.c 官方 100 阶单节 Li-Po 放电表 (4186mV=100% ~ 3537mV=1%)
+    private static readonly ushort[] LiPoTable =
+    [
+        4186, 4156, 4143, 4133, 4122, 4113, 4103, 4094, 4086, 4075, 4067, 4059, 4051, 4043, 4035, 4027, 4019, 4011, 4003, 3997,
+        3989, 3983, 3976, 3969, 3961, 3955, 3949, 3942, 3935, 3929, 3922, 3916, 3909, 3902, 3896, 3890, 3883, 3877, 3870, 3865,
+        3859, 3853, 3848, 3842, 3837, 3833, 3828, 3824, 3819, 3815, 3811, 3808, 3804, 3800, 3797, 3793, 3790, 3787, 3784, 3781,
+        3778, 3775, 3772, 3770, 3767, 3764, 3762, 3759, 3757, 3754, 3751, 3748, 3744, 3741, 3737, 3734, 3730, 3726, 3724, 3720,
+        3717, 3714, 3710, 3706, 3702, 3697, 3693, 3688, 3683, 3677, 3671, 3666, 3662, 3658, 3654, 3646, 3633, 3612, 3579, 3537
+    ];
+
+    private static readonly (int Mv, double Pct)[] AlkalineAnchors =
+        [(1550, 100), (1450, 85), (1350, 65), (1280, 45), (1200, 25), (1100, 10), (950, 0)];
+
+    private static readonly byte[] DeviceIndices = [1, 2, 0xFF, 3, 4, 5, 6];
+    private static readonly (ushort FeatId, byte Func)[] BatteryFeatures = [(0x1004, 0x01), (0x1001, 0x00), (0x1000, 0x00)];
+
+    private enum CallState { Ok, Unsupported, Asleep, Offline }
+
+    /// <summary>电压 (mV) 换算电量百分比：900~1600mV 走碱性干电池分段插值，其余走官方 100 阶 Li-Po 二分查表插值。</summary>
+    public static int VoltageToPercent(int mv)
     {
-        if (iface.Vid != LogitechVid) return null;
-
-        // 罗技 HID++ 必须匹配厂商特定 UsagePage
-        // Usage 0x0002 为 Long Reports (20 字节)
-        // Usage 0x0001 为 Short Reports (7 字节)
-        if (iface.UsagePage != 0xFF00 && iface.UsagePage != 0xFF43)
+        if (mv <= 0) return 0;
+        if (mv is >= 900 and <= 1600)
         {
-            return null;
-        }
-
-        if (verbose)
-        {
-            Console.WriteLine($"[Logitech] 正在尝试罗技接口: UP={iface.UsagePage:X4} U={iface.Usage:X4} In={iface.InputLength} Out={iface.OutputLength}");
-        }
-
-        using var dev = new HidDevice(iface.Path, write: true);
-        if (!dev.CanWrite)
-        {
-            if (verbose) Console.WriteLine("[Logitech] 无法以写权限打开接口");
-            return null;
-        }
-
-        // 优先在 20 字节长报文接口上走 HID++ 2.0
-        if (iface.OutputLength >= 20 && iface.Usage == 0x0002)
-        {
-            // 罗技 Lightspeed 鼠标默认配对索引为 1，其次为 2，接收器自身为 0xFF
-            byte[] deviceIndices = [1, 2, 0xFF, 3, 4, 5, 6];
-            foreach (byte devIdx in deviceIndices)
+            if (mv >= AlkalineAnchors[0].Mv) return 100;
+            if (mv <= AlkalineAnchors[^1].Mv) return 0;
+            for (int i = 0; i < AlkalineAnchors.Length - 1; i++)
             {
-                var r = ReadHidpp20(dev, iface, devIdx, verbose);
-                if (r != null && r.Ok)
-                {
-                    return r;
-                }
+                var (hi, hiP) = AlkalineAnchors[i];
+                var (lo, loP) = AlkalineAnchors[i + 1];
+                if (mv <= hi && mv >= lo)
+                    return Math.Clamp((int)Math.Round(loP + (double)(mv - lo) / (hi - lo) * (hiP - loP)), 0, 100);
             }
+            return 0;
         }
 
-        // 在 7 字节短报文接口上尝试 HID++ 1.0
-        if (iface.OutputLength >= 7 && iface.Usage == 0x0001)
+        if (mv >= LiPoTable[0]) return 100;
+        if (mv <= 3500) return 0;
+        int loIdx = 0, hiIdx = LiPoTable.Length - 1;
+        if (mv < LiPoTable[hiIdx]) return Math.Clamp((int)Math.Round((double)(mv - 3500) / (LiPoTable[hiIdx] - 3500)), 0, 1);
+
+        while (loIdx + 1 < hiIdx)
         {
-            byte[] deviceIndices = [1, 2, 0xFF, 3, 4, 5, 6];
-            foreach (byte devIdx in deviceIndices)
-            {
-                var r = ReadHidpp10(dev, iface, devIdx, verbose);
-                if (r != null && r.Ok)
-                {
-                    return r;
-                }
-            }
+            int mid = (loIdx + hiIdx) >> 1;
+            if (LiPoTable[mid] >= mv) loIdx = mid;
+            else hiIdx = mid;
         }
-
-        return null;
+        int upper = LiPoTable[loIdx], lower = LiPoTable[hiIdx];
+        return upper == lower ? 100 - loIdx : (int)Math.Round((100 - hiIdx) + (double)(mv - lower) / (upper - lower));
     }
 
-    private static Reading? ReadHidpp20(HidDevice dev, HidIface iface, byte devIdx, bool verbose)
-    {
-        // 尝试查询 Feature 0x1004 (Unified Battery) 和 0x1000 (Battery Status)
-        (ushort FeatId, string Name)[] features =
-        [
-            (0x1004, "0x1004 统一电池"),
-            (0x1000, "0x1000 电池状态")
-        ];
-
-        foreach (var (featId, featName) in features)
-        {
-            // 1. 获取 Feature Index
-            byte[] getFeatParam = [(byte)(featId >> 8), (byte)(featId & 0xFF)];
-            var rep = Call(dev, 0x11, devIdx, 0x00, 0x00, getFeatParam, 20, 0.2);
-            if (rep == null || rep.Length < 5) continue;
-
-            if (rep[2] == 0xFF)
-            {
-                // 错误帧，说明该设备索引不支持该 feature
-                continue;
-            }
-
-            byte featIdx = rep[4];
-            if (featIdx == 0) continue;
-
-            if (verbose) Console.WriteLine($"[Logitech] 设备索引 {devIdx} 支持特性 {featName}，特性编号: 0x{featIdx:X2}");
-
-            // 2. 调用具体的电池读取
-            var batteryRep = Call(dev, 0x11, devIdx, featIdx, 0x00, [], 20, 0.3);
-            if (batteryRep == null || batteryRep.Length < 6) continue;
-            if (batteryRep[2] == 0xFF) continue;
-
-            if (featId == 0x1004)
-            {
-                byte level = batteryRep[4];
-                byte status = batteryRep[5];
-                string statusStr = (status is 1 or 2 or 4) ? "充电中" : (status == 3 ? "已充满" : "正常放电");
-                if (verbose) Console.WriteLine($"[Logitech] 读到电量: {level}%, 状态: {statusStr}");
-
-                var reading = Reading.Success(
-                    name: "罗技无线鼠标",
-                    level: level,
-                    source: "罗技 Lightspeed (HID++ 2.0)",
-                    detail: $"{statusStr}",
-                    raw: batteryRep);
-                reading.Charging = status is 1 or 2 or 3 or 4;
-                return reading;
-            }
-
-            if (featId == 0x1000 && batteryRep.Length >= 7)
-            {
-                byte level = batteryRep[4];
-                byte status = batteryRep[6];
-                string statusStr = (status is 1 or 2 or 4) ? "充电中" : (status == 3 ? "已充满" : "正常放电");
-                if (verbose) Console.WriteLine($"[Logitech] 读到电量: {level}%, 状态: {statusStr}");
-
-                var reading = Reading.Success(
-                    name: "罗技无线鼠标",
-                    level: level,
-                    source: "罗技 Lightspeed (HID++ 2.0)",
-                    detail: $"{statusStr}",
-                    raw: batteryRep);
-                reading.Charging = status is 1 or 2 or 3 or 4;
-                return reading;
-            }
-        }
-
-        return null;
-    }
+    public static bool IsHidppInterface(HidIface iface) =>
+        iface.Vid == LogitechVid && iface.UsagePage is 0xFF00 or 0xFF43
+        && ((iface.Usage == 0x0002 && iface.OutputLength >= 20) || (iface.Usage == 0x0001 && iface.OutputLength >= 7));
 
     /// <summary>
-    /// 通过 HID++ 2.0 特性 0x0005 (Device Name) 读取鼠标/键盘真实型号。
-    /// 接收器的 USB 产品串往往只是 "USB Receiver"，只有这条特性才拿得到 "PRO X SUPERLIGHT" 之类的型号名。
+    /// 双通道同步收帧读取：往 20B 长报文接口发送 HID++ 2.0 请求，同时用 WaitForMultipleObjects 监听
+    /// 长报文(0x11 数据)与短报文(0x10 接收器 0x8F 休眠/空槽错误帧)，唤醒态 ~3ms，休眠态 ~12ms，彻底消除超时空等。
     /// </summary>
-    public static string? TryGetDeviceName(HidIface iface, bool verbose = false)
+    public static (Reading? Reading, HidIface? Matched) TryReadDevice(IReadOnlyList<HidIface> cands, string? channelHint = null)
     {
-        if (iface.Vid != LogitechVid) return null;
-        if (iface.UsagePage != 0xFF00 && iface.UsagePage != 0xFF43) return null;
-        // 只看 20 字节长报文接口 (Usage 0x0002)
-        if (iface.Usage != 0x0002 || iface.OutputLength < 20) return null;
+        var longIface = cands.FirstOrDefault(i => i.Vid == LogitechVid && i.UsagePage is 0xFF00 or 0xFF43 && i.Usage == 0x0002 && i.OutputLength >= 20);
+        var shortIface = cands.FirstOrDefault(i => i.Vid == LogitechVid && i.UsagePage is 0xFF00 or 0xFF43 && i.Usage == 0x0001 && i.OutputLength >= 7);
+
+        using var shortDev = shortIface != null ? new HidDevice(shortIface.Path, write: true) : null;
+        using var longDev = longIface != null ? new HidDevice(longIface.Path, write: true) : null;
+        var errListener = shortDev is { IsOpen: true } ? shortDev : null;
+
+        // 1. 持久化快速通道：单次 USB 往返直达（唤醒 ~3ms，休眠 ~12ms 即刻结束）
+        if (TryParseHint(channelHint, out byte hIdx, out ushort hFeatId, out byte hFeatIdx, out byte hFunc, out bool isV20))
+        {
+            if (isV20 && longDev is { CanWrite: true })
+            {
+                var (st, rep) = Call(longDev, errListener, 0x11, hIdx, hFeatIdx, hFunc, [], 20, 90);
+                if (st == CallState.Ok && rep != null && ParseBattery20(hFeatId, rep, channelHint!) is { } fast)
+                    return (fast, longIface);
+                if (st == CallState.Asleep) return (null, longIface);
+            }
+            else if (!isV20 && shortDev is { CanWrite: true } && ReadHidpp10(shortDev, hIdx) is { } r10)
+            {
+                return (r10, shortIface);
+            }
+        }
+
+        // 2. 全槽位 HID++ 2.0（双通道监听：未配对槽位 1ms 秒回 0x08，休眠槽位 ~12ms 秒回 0x09）
+        bool sawAsleep = false;
+        if (longDev is { CanWrite: true })
+        {
+            foreach (byte devIdx in DeviceIndices)
+            {
+                var r = ReadHidpp20(longDev, errListener, devIdx, out bool asleep);
+                if (r != null) return (r, longIface);
+                sawAsleep |= asleep;
+            }
+            if (sawAsleep) return (null, longIface);
+        }
+
+        // 3. 兜底老式 HID++ 1.0 (7B 短报文)
+        if (shortDev is { CanWrite: true })
+        {
+            foreach (byte devIdx in DeviceIndices)
+                if (ReadHidpp10(shortDev, devIdx) is { } r) return (r, shortIface);
+        }
+
+        return (null, longIface ?? shortIface);
+    }
+
+    private static bool TryParseHint(string? hint, out byte devIdx, out ushort featId, out byte featIdx, out byte func, out bool isV20)
+    {
+        devIdx = featIdx = func = 0; featId = 0; isV20 = false;
+        if (string.IsNullOrEmpty(hint)) return false;
+        var p = hint.Split(':');
+        if (p.Length == 5 && p[0] == "logi20" && byte.TryParse(p[1], out devIdx) && ushort.TryParse(p[2], out featId) && byte.TryParse(p[3], out featIdx) && byte.TryParse(p[4], out func))
+        { isV20 = true; return true; }
+        return p.Length == 2 && p[0] == "logi10" && byte.TryParse(p[1], out devIdx);
+    }
+
+    private static Reading? ReadHidpp20(HidDevice longDev, HidDevice? shortDev, byte devIdx, out bool asleep)
+    {
+        asleep = false;
+        foreach (var (featId, func) in BatteryFeatures)
+        {
+            byte featIdx = GetFeatureIndex(longDev, shortDev, devIdx, featId, out CallState st);
+            if (st == CallState.Asleep) { asleep = true; return null; }
+            if (st == CallState.Offline) return null;
+            if (featIdx == 0) continue;
+
+            var (st2, batRep) = Call(longDev, shortDev, 0x11, devIdx, featIdx, func, [], 20, 100);
+            if (st2 == CallState.Asleep) { asleep = true; return null; }
+            if (st2 == CallState.Offline) return null;
+            if (st2 == CallState.Ok && batRep != null && ParseBattery20(featId, batRep, $"logi20:{devIdx}:{featId}:{featIdx}:{func}") is { } r)
+                return r;
+        }
+        return null;
+    }
+
+    private static Reading? ParseBattery20(ushort featId, byte[] rep, string hint)
+    {
+        if (featId is 0x1004 or 0x1000)
+        {
+            int stIdx = featId == 0x1004 ? 5 : 6;
+            if (rep.Length <= stIdx) return null;
+            byte st = rep[stIdx];
+            string str = st is 1 or 2 or 4 ? "充电中" : st == 3 ? "已充满" : "正常放电";
+            return Reading.Success("罗技无线鼠标", rep[4], "罗技 Lightspeed (HID++ 2.0)", str, rep, st is 1 or 2 or 3 or 4, hint);
+        }
+
+        if (featId == 0x1001 && rep.Length >= 7)
+        {
+            int mv = (rep[4] << 8) | rep[5];
+            if (mv is <= 0 or > 20000) return null;
+            byte flags = rep[6];
+            bool ext = (flags & 0x80) != 0, crit = (flags & 0x20) != 0;
+            int bits = flags & 0x03;
+            bool full = ext && bits is 0b01 or 0b11, notChg = ext && bits == 0b10;
+
+            string str = !ext ? "正常放电" : full ? "已充满" : notChg ? "外部供电未充电"
+                : (flags & 0x08) != 0 ? "快充中" : (flags & 0x10) != 0 ? "慢充中" : "充电中";
+            string detail = crit ? $"{mv} mV / {str} / 低电告警" : $"{mv} mV / {str}";
+            return Reading.Success("罗技无线鼠标", full ? 100 : VoltageToPercent(mv), "罗技 Lightspeed (HID++ 2.0)", detail, rep, ext && !notChg, hint);
+        }
+        return null;
+    }
+
+    /// <summary>通过 HID++ 2.0 特性 0x0005 读取真实设备型号（含 G304 分块重叠去重）。</summary>
+    public static string? TryGetDeviceName(HidIface iface)
+    {
+        if (iface.Vid != LogitechVid || iface.UsagePage is not (0xFF00 or 0xFF43) || iface.Usage != 0x0002 || iface.OutputLength < 20)
+            return null;
 
         using var dev = new HidDevice(iface.Path, write: true);
         if (!dev.CanWrite) return null;
 
-        byte[] deviceIndices = [1, 2, 0xFF, 3, 4, 5, 6];
-        foreach (byte devIdx in deviceIndices)
+        Span<byte> chunkParam = stackalloc byte[1];
+        foreach (byte devIdx in DeviceIndices)
         {
-            string? model = QueryDeviceName(dev, devIdx, verbose);
-            if (!string.IsNullOrWhiteSpace(model))
-            {
-                return model;
-            }
-        }
+            byte featIdx = GetFeatureIndex(dev, null, devIdx, 0x0005, out _);
+            if (featIdx == 0) continue;
 
+            var (st2, cntRep) = Call(dev, null, 0x11, devIdx, featIdx, 0x00, [], 20, 100);
+            if (st2 != CallState.Ok || cntRep == null || cntRep.Length < 5 || cntRep[4] is 0 or > 128) continue;
+
+            int len = cntRep[4];
+            var sb = new StringBuilder(len);
+            for (int c = 0, total = (len + 15) / 16; c < total; c++)
+            {
+                chunkParam[0] = (byte)c;
+                var (st3, rep) = Call(dev, null, 0x11, devIdx, featIdx, 0x01, chunkParam, 20, 100);
+                if (st3 != CallState.Ok || rep == null || rep.Length < 20) break;
+                int take = Math.Min(16, len - sb.Length);
+                if (take <= 0) break;
+
+                string piece = Encoding.UTF8.GetString(rep, 4, take);
+                if (sb.Length > 0 && piece.Length >= 4 && sb.ToString().Contains(piece[..Math.Min(8, piece.Length)], StringComparison.Ordinal)) break;
+                sb.Append(piece);
+            }
+
+            string raw = sb.ToString();
+            int nul = raw.IndexOf('\0');
+            string model = (nul >= 0 ? raw[..nul] : raw).Trim('\uFFFD', ' ');
+            if (!DeviceNameResolver.IsGeneric(model)) return model;
+        }
         return null;
     }
 
-    private static string? QueryDeviceName(HidDevice dev, byte devIdx, bool verbose)
+    private static byte GetFeatureIndex(HidDevice longDev, HidDevice? shortDev, byte devIdx, ushort featId, out CallState state)
     {
-        // 1. 取特性索引
-        var featRep = Call(dev, 0x11, devIdx, 0x00, 0x00, [0x00, 0x05], 20, 0.25);
-        if (featRep == null || featRep.Length < 5 || featRep[2] == 0xFF) return null;
-
-        byte featIdx = featRep[4];
-        if (featIdx == 0) return null;
-
-        // 2. getCount -> 型号名字节长度
-        var countRep = Call(dev, 0x11, devIdx, featIdx, 0x00, [], 20, 0.3);
-        if (countRep == null || countRep.Length < 5 || countRep[2] == 0xFF) return null;
-
-        int length = countRep[4];
-        if (length is <= 0 or > 128) return null;
-
-        // 3. getDeviceName(chunkIndex) 逐块取 16 字节
-        var sb = new StringBuilder(length);
-        int chunks = (length + 15) / 16;
-        for (int chunk = 0; chunk < chunks; chunk++)
-        {
-            var chunkRep = Call(dev, 0x11, devIdx, featIdx, 0x01, [(byte)chunk], 20, 0.3);
-            if (chunkRep == null || chunkRep.Length < 20 || chunkRep[2] == 0xFF) break;
-
-            int take = Math.Min(16, length - sb.Length);
-            if (take <= 0) break;
-
-            string piece = Encoding.UTF8.GetString(chunkRep, 4, take);
-
-            // 部分接收器固件（如 G304 的 C53F）会把「名称开头的若干字节」当后续块再返回一次，
-            // 拼出来就是 "G304 Lightspeed 304 Lightspeed W04 Li" 这种脏串。
-            // 一旦发现本块内容与已累积内容重叠，即判定为重复脏数据并截断。
-            if (sb.Length > 0)
-            {
-                string head = piece.Length >= 8 ? piece[..8] : piece;
-                if (head.Length >= 4 && sb.ToString().Contains(head, StringComparison.Ordinal))
-                {
-                    break;
-                }
-            }
-
-            sb.Append(piece);
-        }
-
-        string raw = sb.ToString();
-        int nulAt = raw.IndexOf('\0');
-        if (nulAt >= 0)
-        {
-            raw = raw[..nulAt];
-        }
-
-        string model = raw.Trim('\uFFFD', ' ');
-        if (verbose) Console.WriteLine($"[Logitech] 设备索引 {devIdx} 型号: {model}");
-
-        return DeviceNameResolver.IsGeneric(model) ? null : model;
+        Span<byte> param = [(byte)(featId >> 8), (byte)(featId & 0xFF)];
+        var (st, rep) = Call(longDev, shortDev, 0x11, devIdx, 0x00, 0x00, param, 20, 80);
+        state = st;
+        return st == CallState.Ok && rep is { Length: >= 5 } ? rep[4] : (byte)0;
     }
 
-    private static Reading? ReadHidpp10(HidDevice dev, HidIface iface, byte devIdx, bool verbose)
+    private static Reading? ReadHidpp10(HidDevice dev, byte devIdx)
     {
-        byte[] body = new byte[7];
-        body[0] = 0x10;
-        body[1] = devIdx;
-        body[2] = 0x0D; // 电池查询
-        body[3] = 0x00;
-
-        dev.Drain();
+        Span<byte> body = [0x10, devIdx, 0x0D, 0, 0, 0, 0];
+        dev.FlushInput();
         if (!dev.WriteOutput(body)) return null;
 
-        byte[] readBuf = new byte[64];
-        DateTime deadline = DateTime.UtcNow.AddMilliseconds(250);
-
-        while (DateTime.UtcNow < deadline)
+        Span<byte> buf = stackalloc byte[64];
+        long deadline = Environment.TickCount64 + 60;
+        while (true)
         {
-            if (dev.TryReadInput(readBuf, 80, out int bytesRead))
-            {
-                if (bytesRead >= 4 && readBuf[0] == 0x10 && readBuf[1] == devIdx && readBuf[2] == 0x0D)
-                {
-                    byte level = readBuf[3];
-                    if (level <= 100)
-                    {
-                        if (verbose) Console.WriteLine($"[Logitech] 读到 HID++ 1.0 电量: {level}%");
-                        return Reading.Success(
-                            name: "罗技无线鼠标",
-                            level: level,
-                            source: "罗技 HID++ 1.0",
-                            detail: "正常放电",
-                            raw: readBuf[..bytesRead]);
-                    }
-                }
-            }
+            int rem = (int)(deadline - Environment.TickCount64);
+            if (rem <= 0 || !dev.TryReadInput(buf, rem, out int n)) return null;
+            if (n < 4 || buf[1] != devIdx) continue;
+            if (buf[2] == 0x8F) return null;
+            if (buf[0] == 0x10 && buf[2] == 0x0D && buf[3] <= 100)
+                return Reading.Success("罗技无线鼠标", buf[3], "罗技 HID++ 1.0", "正常放电", buf[..n].ToArray(), false, $"logi10:{devIdx}");
         }
-
-        return null;
     }
 
-    private static byte[]? Call(
-        HidDevice dev,
-        byte reportId,
-        byte devIdx,
-        byte featIdx,
-        byte func,
-        byte[] parameters,
-        int length,
-        double timeoutSec)
+    private static (CallState State, byte[]? Reply) Call(
+        HidDevice primary, HidDevice? shortErrDev, byte reportId, byte devIdx, byte featIdx, byte func, ReadOnlySpan<byte> parameters, int length, int timeoutMs)
     {
-        byte[] body = new byte[length];
-        body[0] = reportId;
-        body[1] = devIdx;
-        body[2] = featIdx;
-        body[3] = (byte)(((func & 0x0F) << 4) | 0x01); // Software ID = 1
+        Span<byte> body = stackalloc byte[length];
+        body.Clear();
+        body[0] = reportId; body[1] = devIdx; body[2] = featIdx;
+        body[3] = (byte)(((func & 0x0F) << 4) | 0x01);
+        parameters[..Math.Min(parameters.Length, length - 4)].CopyTo(body[4..]);
 
-        if (parameters.Length > 0)
+        primary.FlushInput();
+        shortErrDev?.FlushInput();
+        if (!primary.WriteOutput(body)) return (CallState.Offline, null);
+
+        Span<byte> buf = stackalloc byte[Math.Max(64, length)];
+        long deadline = Environment.TickCount64 + timeoutMs;
+        while (true)
         {
-            Array.Copy(parameters, 0, body, 4, Math.Min(parameters.Length, length - 4));
-        }
+            int rem = (int)(deadline - Environment.TickCount64);
+            if (rem <= 0) return (CallState.Offline, null);
 
-        dev.Drain();
-        if (!dev.WriteOutput(body))
-        {
-            return null;
-        }
+            int which = HidDevice.TryReadEither(primary, shortErrDev, buf, rem, out int n);
+            if (which < 0) return (CallState.Offline, null);
+            if (n < 4 || buf[1] != devIdx) continue;
 
-        DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
-        byte[] readBuf = new byte[Math.Max(64, length)];
-
-        while (DateTime.UtcNow < deadline)
-        {
-            if (dev.TryReadInput(readBuf, 60, out int bytesRead))
+            // 副通道(0x10)或主通道(0x11)收到的接收器错误帧 0x8F：0x09=休眠，0x05/0x08=空槽
+            if (buf[2] == 0x8F)
             {
-                if (bytesRead >= 4 && readBuf[0] == reportId && readBuf[1] == devIdx)
-                {
-                    if (readBuf[2] == 0xFF) // 错误帧
-                    {
-                        return readBuf[..bytesRead];
-                    }
-
-                    if (readBuf[2] == featIdx && ((readBuf[3] >> 4) & 0x0F) == func)
-                    {
-                        return readBuf[..bytesRead];
-                    }
-                }
+                byte err = n >= 6 ? buf[5] : (byte)0;
+                return (err == 0x09 ? CallState.Asleep : err is 0x05 or 0x08 ? CallState.Offline : CallState.Unsupported, buf[..n].ToArray());
             }
-        }
 
-        return null;
+            if (buf[0] != reportId) continue;
+            if (buf[2] == 0xFF)
+                return (n >= 6 && buf[5] == 0x09 ? CallState.Asleep : CallState.Unsupported, buf[..n].ToArray());
+            if (buf[2] == featIdx && ((buf[3] >> 4) & 0x0F) == func)
+                return (CallState.Ok, buf[..n].ToArray());
+        }
     }
 }

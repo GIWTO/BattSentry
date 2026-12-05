@@ -5,167 +5,93 @@ namespace BattSentry.Core.Hid;
 
 public static class HidEnumerator
 {
-    public static unsafe List<HidIface> Enumerate()
+    public static unsafe (string Product, string Manufacturer) ReadStrings(string devicePath)
     {
-        var list = new List<HidIface>();
-        nint hDevInfo = Win32Hid.SetupDiGetClassDevsW(
-            in Win32Hid.GUID_DEVINTERFACE_HID,
-            0,
-            0,
-            Win32Hid.DIGCF_PRESENT | Win32Hid.DIGCF_DEVICEINTERFACE);
-
-        if (hDevInfo == -1 || hDevInfo == 0)
+        nint hDev = Win32Hid.CreateFile(devicePath, 0, Win32Hid.FILE_SHARE_RW, 0, Win32Hid.OPEN_EXISTING, 0, 0);
+        if (hDev is 0 or -1) return ("", "");
+        try
         {
-            return list;
+            char* buf = stackalloc char[256];
+            string prod = Win32Hid.HidD_GetProductString(hDev, buf, 512) ? new string(buf) : "";
+            string maker = Win32Hid.HidD_GetManufacturerString(hDev, buf, 512) ? new string(buf) : "";
+            return (prod, maker);
         }
+        finally { Win32Hid.CloseHandle(hDev); }
+    }
+
+    public static unsafe List<HidIface> Enumerate(bool readStrings = true)
+    {
+        var list = new List<HidIface>(24);
+        nint hDevInfo = Win32Hid.SetupDiGetClassDevsW(in Win32Hid.GUID_DEVINTERFACE_HID, 0, 0, Win32Hid.DIGCF_PRESENT_IFACE);
+        if (hDevInfo is 0 or -1) return list;
+
+        Dictionary<(int, int), (string, string)>? strCache = readStrings ? new() : null;
+        byte* stackDetail = stackalloc byte[512];
+        char* strBuf = stackalloc char[256];
+        uint detailCbSize = (uint)(IntPtr.Size == 8 ? 8 : 5);
 
         try
         {
-            var ifaceData = new Win32Hid.SP_DEVICE_INTERFACE_DATA();
-            ifaceData.cbSize = (uint)sizeof(Win32Hid.SP_DEVICE_INTERFACE_DATA);
-
-            int memberIndex = 0;
-            while (Win32Hid.SetupDiEnumDeviceInterfaces(
-                hDevInfo,
-                0,
-                in Win32Hid.GUID_DEVINTERFACE_HID,
-                memberIndex++,
-                ref ifaceData))
+            var ifaceData = new Win32Hid.SP_DEVICE_INTERFACE_DATA { cbSize = (uint)sizeof(Win32Hid.SP_DEVICE_INTERFACE_DATA) };
+            for (int i = 0; Win32Hid.SetupDiEnumDeviceInterfaces(hDevInfo, 0, in Win32Hid.GUID_DEVINTERFACE_HID, i, ref ifaceData); i++)
             {
-                Win32Hid.SetupDiGetDeviceInterfaceDetailW(
-                    hDevInfo,
-                    ref ifaceData,
-                    null,
-                    0,
-                    out uint requiredSize,
-                    0);
+                Win32Hid.SetupDiGetDeviceInterfaceDetailW(hDevInfo, ref ifaceData, null, 0, out uint reqSize, 0);
+                if (reqSize <= 4) continue;
 
-                if (requiredSize == 0)
+                string? path;
+                if (reqSize <= 512)
                 {
-                    continue;
+                    *(uint*)stackDetail = detailCbSize;
+                    path = Win32Hid.SetupDiGetDeviceInterfaceDetailW(hDevInfo, ref ifaceData, stackDetail, reqSize, out _, 0)
+                        ? Marshal.PtrToStringUni((nint)(stackDetail + 4)) : null;
                 }
-
-                byte[] detailBuffer = new byte[requiredSize];
-                fixed (byte* pBuffer = detailBuffer)
+                else
                 {
-                    // 设置 SP_DEVICE_INTERFACE_DETAIL_DATA_W 的 cbSize
-                    // 64位系统为 8 字节对齐，32位系统为 5 字节
-                    uint detailCbSize = (uint)(IntPtr.Size == 8 ? 8 : 5);
-                    *(uint*)pBuffer = detailCbSize;
-
-                    if (!Win32Hid.SetupDiGetDeviceInterfaceDetailW(
-                        hDevInfo,
-                        ref ifaceData,
-                        pBuffer,
-                        requiredSize,
-                        out _,
-                        0))
+                    byte[] heapBuf = new byte[reqSize];
+                    fixed (byte* p = heapBuf)
                     {
-                        continue;
-                    }
-
-                    // DevicePath 从 cbSize (DWORD 4 字节偏移) 开始
-                    string devicePath = Marshal.PtrToStringUni((nint)(pBuffer + 4)) ?? string.Empty;
-                    if (string.IsNullOrEmpty(devicePath))
-                    {
-                        continue;
-                    }
-
-                    // 读取 InstanceId
-                    char[] instanceChars = new char[512];
-                    string instanceId = string.Empty;
-                    fixed (char* pInst = instanceChars)
-                    {
-                        if (Win32Hid.SetupDiGetDeviceInstanceIdW(
-                            hDevInfo,
-                            ref ifaceData,
-                            pInst,
-                            512,
-                            out _))
-                        {
-                            instanceId = new string(pInst);
-                        }
-                    }
-
-                    // 打开设备句柄读取属性
-                    nint hDev = Win32Hid.CreateFile(
-                        devicePath,
-                        0, // 只读元数据查询
-                        Win32Hid.FILE_SHARE_READ | Win32Hid.FILE_SHARE_WRITE,
-                        0,
-                        Win32Hid.OPEN_EXISTING,
-                        0,
-                        0);
-
-                    if (hDev == 0 || hDev == -1)
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        var attrs = new Win32Hid.HIDD_ATTRIBUTES();
-                        attrs.Size = (uint)sizeof(Win32Hid.HIDD_ATTRIBUTES);
-                        if (!Win32Hid.HidD_GetAttributes(hDev, ref attrs))
-                        {
-                            continue;
-                        }
-
-                        var caps = new Win32Hid.HIDP_CAPS();
-                        if (Win32Hid.HidD_GetPreparsedData(hDev, out nint pData))
-                        {
-                            try
-                            {
-                                Win32Hid.HidP_GetCaps(pData, ref caps);
-                            }
-                            finally
-                            {
-                                Win32Hid.HidD_FreePreparsedData(pData);
-                            }
-                        }
-
-                        char[] strBuf = new char[256];
-                        string product = string.Empty;
-                        string manufacturer = string.Empty;
-                        fixed (char* pStr = strBuf)
-                        {
-                            if (Win32Hid.HidD_GetProductString(hDev, pStr, 512))
-                            {
-                                product = new string(pStr);
-                            }
-                            if (Win32Hid.HidD_GetManufacturerString(hDev, pStr, 512))
-                            {
-                                manufacturer = new string(pStr);
-                            }
-                        }
-
-                        list.Add(new HidIface
-                        {
-                            Path = devicePath,
-                            Vid = attrs.VendorID,
-                            Pid = attrs.ProductID,
-                            UsagePage = caps.UsagePage,
-                            Usage = caps.Usage,
-                            InputLength = caps.InputReportByteLength,
-                            OutputLength = caps.OutputReportByteLength,
-                            FeatureLength = caps.FeatureReportByteLength,
-                            Product = product,
-                            Manufacturer = manufacturer,
-                            InstanceId = instanceId
-                        });
-                    }
-                    finally
-                    {
-                        Win32Hid.CloseHandle(hDev);
+                        *(uint*)p = detailCbSize;
+                        path = Win32Hid.SetupDiGetDeviceInterfaceDetailW(hDevInfo, ref ifaceData, p, reqSize, out _, 0)
+                            ? Marshal.PtrToStringUni((nint)(p + 4)) : null;
                     }
                 }
+                if (string.IsNullOrEmpty(path)) continue;
+
+                nint hDev = Win32Hid.CreateFile(path, 0, Win32Hid.FILE_SHARE_RW, 0, Win32Hid.OPEN_EXISTING, 0, 0);
+                if (hDev is 0 or -1) continue;
+
+                try
+                {
+                    var attrs = new Win32Hid.HIDD_ATTRIBUTES { Size = (uint)sizeof(Win32Hid.HIDD_ATTRIBUTES) };
+                    if (!Win32Hid.HidD_GetAttributes(hDev, ref attrs)) continue;
+
+                    var caps = new Win32Hid.HIDP_CAPS();
+                    if (Win32Hid.HidD_GetPreparsedData(hDev, out nint pData))
+                    {
+                        try { Win32Hid.HidP_GetCaps(pData, ref caps); }
+                        finally { Win32Hid.HidD_FreePreparsedData(pData); }
+                    }
+
+                    string prod = "", maker = "";
+                    if (strCache != null)
+                    {
+                        var key = ((int)attrs.VendorID, (int)attrs.ProductID);
+                        if (!strCache.TryGetValue(key, out var cached))
+                        {
+                            prod = Win32Hid.HidD_GetProductString(hDev, strBuf, 512) ? new string(strBuf) : "";
+                            maker = Win32Hid.HidD_GetManufacturerString(hDev, strBuf, 512) ? new string(strBuf) : "";
+                            strCache[key] = (prod, maker);
+                        }
+                        else (prod, maker) = cached;
+                    }
+
+                    list.Add(new HidIface(path, attrs.VendorID, attrs.ProductID, caps.UsagePage, caps.Usage,
+                        caps.InputReportByteLength, caps.OutputReportByteLength, caps.FeatureReportByteLength, prod, maker));
+                }
+                finally { Win32Hid.CloseHandle(hDev); }
             }
         }
-        finally
-        {
-            Win32Hid.SetupDiDestroyDeviceInfoList(hDevInfo);
-        }
-
+        finally { Win32Hid.SetupDiDestroyDeviceInfoList(hDevInfo); }
         return list;
     }
 }

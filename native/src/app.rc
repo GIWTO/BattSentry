@@ -1,0 +1,31 @@
+#pragma code_page(65001)
+1 ICON "../../app.ico"
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "BattSentry"
+            VALUE "FileDescription",  "电量哨兵 - 原生无线外设电量托盘"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "BattSentry.App"
+            VALUE "OriginalFilename", "BattSentry.App.exe"
+            VALUE "ProductName",      "电量哨兵 (BattSentry)"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
