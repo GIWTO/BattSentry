@@ -5,6 +5,7 @@
 
 #define WM_TRAYICON          (WM_APP + 1)
 #define WM_APP_REFRESH_DONE  (WM_APP + 2)
+#define WM_APP_SHOW_PANEL    (WM_APP + 3)
 #define TIMER_POLL           1
 #define TIMER_BLINK          2
 #define TIMER_HOTPLUG        3
@@ -42,7 +43,6 @@ typedef struct {
     bool          blink_active;
     bool          low_alert_enabled;
     volatile LONG refreshing;
-    ULONGLONG     last_hotplug_ms;
 } AppState;
 
 static AppState g_app;
@@ -301,6 +301,9 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         sync_tray_and_ui();
         SetTimer(hwnd, TIMER_TRIM, 1000, NULL);
         return 0;
+    } else if (msg == WM_APP_SHOW_PANEL) {
+        if (!ui_panel_is_visible()) ui_panel_toggle();
+        return 0;
     } else if (msg == WM_TIMER) {
         if (wParam == TIMER_POLL) trigger_refresh(false);
         else if (wParam == TIMER_BLINK) {
@@ -317,11 +320,8 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         return 0;
     } else if (msg == WM_DEVICECHANGE) {
-        ULONGLONG now = GetTickCount64();
-        if (now - g_app.last_hotplug_ms > 300) {
-            g_app.last_hotplug_ms = now;
-            SetTimer(hwnd, TIMER_HOTPLUG, 220, NULL);
-        }
+        // 尾沿防抖：每次事件重置 350ms 定时器，确保复合 USB 设备枚举完全就绪后再刷新
+        SetTimer(hwnd, TIMER_HOTPLUG, 350, NULL);
         return 0;
     } else if (g_app.msg_taskbar_created && msg == g_app.msg_taskbar_created) {
         g_app.fallback.added = false;
@@ -334,6 +334,15 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     (void)hPrev; (void)lpCmd; (void)nShow;
+
+    // 单实例互斥保护：重复启动时唤起已有实例的面板并退出
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, L"Local\\BattSentry_SingleInstance");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"BattSentry_TrayMessageWindow", NULL);
+        if (existing) PostMessageW(existing, WM_APP_SHOW_PANEL, 0, 0);
+        CloseHandle(hMutex);
+        return 0;
+    }
 
     // PerMonitorV2 高分屏感知（动态加载兼容 Win10 1703+）
     typedef BOOL (WINAPI *PFN_SetDpiCtx)(HANDLE);
@@ -380,5 +389,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     for (int i = 0; i < MAX_DEVICES; i++) if (g_app.slots[i].used) delete_slot(&g_app.slots[i]);
     DestroyWindow(g_app.hwnd);
     dm_destroy(&g_app.dm);
+    if (hMutex) {
+        ReleaseMutex(hMutex);
+        CloseHandle(hMutex);
+    }
     return 0;
 }

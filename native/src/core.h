@@ -8,7 +8,7 @@
 #include <stddef.h>
 
 #define MAX_DEVICES      32
-#define MAX_HID_IFACES   96
+#define MAX_HID_IFACES   512
 #define MAX_PROTO_REQS   8
 #define MAX_STR          128
 #define MAX_PATH_STR     512

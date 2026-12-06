@@ -500,10 +500,13 @@ bool captured_listen(const HidIface* cands, int count, const ProtocolConfig* pro
 }
 
 bool captured_validate(const ProtocolConfig* proto, int vid, int pid, int expected_level, char* msg_out, int msg_cap) {
-    HidIface all[MAX_HID_IFACES], cands[32];
+    HidIface* all = (HidIface*)calloc(MAX_HID_IFACES, sizeof(HidIface));
+    if (!all) { strncpy(msg_out, "内存不足", (size_t)(msg_cap - 1)); return false; }
+    HidIface cands[32];
     int total = hid_enumerate(all, MAX_HID_IFACES, false), cc = 0;
     for (int i = 0; i < total && cc < 32; i++)
         if (all[i].vid == vid && all[i].pid == pid) cands[cc++] = all[i];
+    free(all);
     if (cc == 0) { strncpy(msg_out, "未找到目标设备的 HID 接口", (size_t)(msg_cap - 1)); return false; }
 
     Reading r;
@@ -541,11 +544,26 @@ InferResult pcap_analyze_single(const wchar_t* file_path, int target_vid, int ta
 
     FILE* fp = _wfopen(file_path, L"rb");
     if (!fp) { strncpy(res.message, "无法打开 PCAP 文件", sizeof(res.message) - 1); return res; }
-    static char io_buf[65536];
-    setvbuf(fp, io_buf, _IOFBF, sizeof(io_buf));
+    char* io_buf = (char*)malloc(65536);
+    if (io_buf) setvbuf(fp, io_buf, _IOFBF, 65536);
 
     uint8_t head[24], hdr[16];
-    if (fread(head, 1, 24, fp) != 24) { fclose(fp); strncpy(res.message, "PCAP 文件头损坏", sizeof(res.message) - 1); return res; }
+    if (fread(head, 1, 24, fp) != 24) {
+        fclose(fp); free(io_buf);
+        strncpy(res.message, "PCAP 文件头损坏", sizeof(res.message) - 1);
+        return res;
+    }
+    uint32_t magic = rd_u32(head);
+    if (magic == 0x0A0D0D0A) {
+        fclose(fp); free(io_buf);
+        strncpy(res.message, "暂不支持 pcapng 格式，请在 Wireshark 中另存为传统 .pcap 格式", sizeof(res.message) - 1);
+        return res;
+    }
+    if (magic != 0xA1B2C3D4 && magic != 0xA1B23C4D) {
+        fclose(fp); free(io_buf);
+        strncpy(res.message, "不支持的 PCAP 文件魔数（需小端标准 .pcap 格式）", sizeof(res.message) - 1);
+        return res;
+    }
 
     typedef struct { uint16_t bus, dev; uint8_t ep; uint8_t len; uint8_t data[64]; } MiniFrame;
     int cap_frames = 2048, cnt = 0;
@@ -555,6 +573,11 @@ InferResult pcap_analyze_single(const wchar_t* file_path, int target_vid, int ta
 
     uint8_t* pkt = (uint8_t*)malloc(4096);
     uint32_t pkt_cap = 4096;
+    if (!frames || !pkt) {
+        fclose(fp); free(io_buf); free(frames); free(pkt);
+        strncpy(res.message, "内存不足，无法解析 PCAP", sizeof(res.message) - 1);
+        return res;
+    }
 
     while (fread(hdr, 1, 16, fp) == 16) {
         uint32_t incl = rd_u32(hdr + 8);
@@ -618,6 +641,7 @@ InferResult pcap_analyze_single(const wchar_t* file_path, int target_vid, int ta
         memcpy(f->data, use_pl, f->len);
     }
     fclose(fp);
+    free(io_buf);
     free(pkt);
 
     // 若指定了 target_vid，过滤归属该设备的帧

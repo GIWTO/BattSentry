@@ -730,7 +730,8 @@ static Reading read_single_device(DeviceManager* dm, const DeviceConfig* dev, co
 int dm_refresh_all(DeviceManager* dm, bool force_enumerate) {
     DeviceConfig devs[MAX_DEVICES];
     int dcnt = 0;
-    HidIface all_ifaces[MAX_HID_IFACES];
+    HidIface* all_ifaces = (HidIface*)calloc(MAX_HID_IFACES, sizeof(HidIface));
+    if (!all_ifaces) return 0;
     int total = 0;
     bool use_fast = false;
 
@@ -770,6 +771,7 @@ int dm_refresh_all(DeviceManager* dm, bool force_enumerate) {
 
     Reading res[MAX_DEVICES];
     for (int i = 0; i < dcnt; i++) res[i] = read_single_device(dm, &devs[i], all_ifaces, total, &cfg_changed);
+    free(all_ifaces);
 
     EnterCriticalSection(&dm->lock);
     dm->reading_count = dcnt;

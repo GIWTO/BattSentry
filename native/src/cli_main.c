@@ -14,7 +14,8 @@ static void print_usage(void) {
 
 static void list_hid_devices(void) {
     printf("正在枚举系统 HID 接口...\n");
-    HidIface list[MAX_HID_IFACES];
+    HidIface* list = (HidIface*)calloc(MAX_HID_IFACES, sizeof(HidIface));
+    if (!list) return;
     int n = hid_enumerate(list, MAX_HID_IFACES, true);
     printf("找到 %d 个 HID 接口:\n\n", n);
 
@@ -51,6 +52,7 @@ static void list_hid_devices(void) {
         if (hit && r.ok && r.has_level) printf(" [★ 读到电量: %d%% - %s]", r.level, r.source);
         printf("\n");
     }
+    free(list);
 }
 
 static void read_once(void) {
