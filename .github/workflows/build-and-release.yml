@@ -63,6 +63,17 @@ jobs:
           Copy-Item bin/BattSentry.Cli.exe ../BattSentry.Cli.exe -Force
           Pop-Location
 
+      - name: Run Core Unit Tests
+        shell: pwsh
+        run: |
+          Push-Location native
+          gcc -std=c17 -Wall -Wno-unused-function `
+            src/hid_win32.c src/protocols.c src/config_mgr.c tests/test_core.c `
+            -o bin/test_core.exe -luser32 -lshell32 -ladvapi32 -lkernel32 -lm
+          .\bin\test_core.exe
+          Remove-Item bin/test_core.exe -Force
+          Pop-Location
+
       - name: Create Portable Zip
         shell: pwsh
         run: |
