@@ -1,7 +1,9 @@
 ; BattSentry - Inno Setup 现代高压缩安装脚本
 #define MyAppName "电量哨兵"
 #define MyAppId "BattSentry"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "BattSentry"
 #define MyAppExeName "BattSentry.App.exe"
 #define MyAppIcon "..\app.ico"
